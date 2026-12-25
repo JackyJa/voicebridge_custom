@@ -35,14 +35,14 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "VoiceBridge"
 SAMPLE_RATE = 48_000
-BLOCK_SIZE = 480  # 10 ms at 48 kHz
+BLOCK_SIZE = 960  # 20 ms at 48 kHz
 SUPPORTED_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".wma", ".aiff", ".aif"}
 
 
 class MicRingBuffer:
     """Small lock-protected mono ring buffer shared by the audio callbacks."""
 
-    def __init__(self, capacity: int = SAMPLE_RATE * 2) -> None:
+    def __init__(self, capacity: int = SAMPLE_RATE * 4) -> None:
         self.buffer = np.zeros(capacity, dtype=np.float32)
         self.capacity = capacity
         self.read_pos = 0
@@ -89,6 +89,51 @@ class MicRingBuffer:
                 self.count -= take
         return out
 
+    def available(self) -> int:
+        with self.lock:
+            return self.count
+
+    def read_resampled(
+        self, frames: int, ratio: float, phase: float
+    ) -> tuple[np.ndarray, float]:
+        """Read audio with gentle adaptive resampling.
+
+        The input and output devices have independent hardware clocks. A tiny,
+        occupancy-controlled ratio correction prevents the ring buffer from
+        slowly drifting toward overflow or underrun.
+        """
+        ratio = float(np.clip(ratio, 0.995, 1.005))
+        positions = phase + np.arange(frames, dtype=np.float32) * ratio
+        last_position = float(positions[-1]) if frames else phase
+        required = int(np.floor(last_position)) + 2
+        consume = int(np.floor(phase + frames * ratio))
+        next_phase = phase + frames * ratio - consume
+
+        out = np.zeros(frames, dtype=np.float32)
+        with self.lock:
+            if self.count < required:
+                # Drop an incomplete stale block rather than replaying delayed
+                # speech on a later callback.
+                self.read_pos = self.write_pos
+                self.count = 0
+                return out, 0.0
+
+            first = min(required, self.capacity - self.read_pos)
+            source = np.empty(required, dtype=np.float32)
+            source[:first] = self.buffer[self.read_pos:self.read_pos + first]
+            rest = required - first
+            if rest:
+                source[first:] = self.buffer[:rest]
+
+            left = positions.astype(np.int32)
+            fraction = positions - left
+            out[:] = source[left] + (source[left + 1] - source[left]) * fraction
+
+            self.read_pos = (self.read_pos + consume) % self.capacity
+            self.count -= consume
+
+        return out, next_phase
+
 
 @dataclass
 class DeviceChoice:
@@ -117,6 +162,8 @@ class AudioEngine:
         self.output_stream: Optional[sd.OutputStream] = None
         self.lock = threading.RLock()
         self.last_callback_error: Optional[str] = None
+        self._resample_phase = 0.0
+        self._target_buffer_frames = BLOCK_SIZE * 4
 
     @property
     def connected(self) -> bool:
@@ -125,6 +172,7 @@ class AudioEngine:
     def start(self, input_device: int, output_device: int) -> None:
         self.disconnect()
         self.mic_buffer = MicRingBuffer()
+        self._resample_phase = 0.0
         output_info = sd.query_devices(output_device)
         self.output_channels = 2 if int(output_info.get("max_output_channels", 0)) >= 2 else 1
 
@@ -135,7 +183,7 @@ class AudioEngine:
                 samplerate=SAMPLE_RATE,
                 blocksize=BLOCK_SIZE,
                 dtype="float32",
-                latency="low",
+                latency="high",
                 callback=self._input_callback,
             )
             self.output_stream = sd.OutputStream(
@@ -144,10 +192,24 @@ class AudioEngine:
                 samplerate=SAMPLE_RATE,
                 blocksize=BLOCK_SIZE,
                 dtype="float32",
-                latency="low",
+                latency="high",
                 callback=self._output_callback,
             )
+            # Start capture first and prefill the ring buffer. Starting both
+            # streams simultaneously makes the first output callbacks prone
+            # to underruns before the input callback has delivered any audio.
             self.input_stream.start()
+            deadline = time.monotonic() + 1.0
+            while (
+                self.mic_buffer.available() < self._target_buffer_frames
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.002)
+            if self.mic_buffer.available() < self._target_buffer_frames:
+                raise RuntimeError(
+                    "The microphone did not provide enough audio to initialize "
+                    "the low-dropout buffer."
+                )
             self.output_stream.start()
         except Exception:
             self.disconnect()
@@ -217,7 +279,15 @@ class AudioEngine:
     def _output_callback(self, outdata, frames, time_info, status) -> None:
         if status:
             self.last_callback_error = str(status)
-        live_mic = self.mic_buffer.read(frames)
+        buffered = self.mic_buffer.available()
+        target = self._target_buffer_frames
+        # If the ring is filling up, consume very slightly faster; if it is
+        # draining, consume slightly slower. This tracks real device-clock drift.
+        correction = (buffered - target) / max(target * 200.0, 1.0)
+        ratio = float(np.clip(1.0 + correction, 0.995, 1.005))
+        live_mic, self._resample_phase = self.mic_buffer.read_resampled(
+            frames, ratio, self._resample_phase
+        )
         with self.lock:
             is_playing = self.state == "playing" and self.audio is not None
             volume = self.volume
@@ -545,7 +615,7 @@ class VoiceBridgeWindow(QMainWindow):
         self.signal_label.setObjectName("muted")
         foot.addWidget(self.signal_label)
         foot.addStretch(1)
-        rate_label = QLabel("48 kHz  ·  Mono voice  ·  No added effects")
+        rate_label = QLabel("48 kHz  ·  Adaptive clock sync  ·  Buffered audio")
         rate_label.setObjectName("muted")
         foot.addWidget(rate_label)
         status_layout.addLayout(foot)
